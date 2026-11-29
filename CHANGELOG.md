@@ -1,5 +1,16 @@
 # Changelog
 
+## 4.11
+- Device-owner spoof tells the real device or profile owner the truth, no listing needed.
+- Exempt picker shows every launchable app and takes a package name (#5).
+- Device-owner spoof keys on appId, so system apps in a work profile are answered truthfully.
+- Spoofed answers run the real call first: permission errors stay stock.
+- Debugging category also covers shell `pm` commands on a restricted user.
+- Failed setting saves are rolled back and reported.
+- Category text says what is reported, not enforced. Failed-unlock wipes still happen.
+- More `UserManager` / `DevicePolicyManager` overloads covered.
+- CI pins actions by commit, validates the Gradle wrapper and uploads the release APK.
+
 ## 4.10
 - Don't tick the `android` scope entry: it hooks nothing and breaks Zygisk.
 - Device-owner spoof can answer chosen apps truthfully, for your own DPC.
@@ -54,7 +65,7 @@
 
 ## 4.0
 - Modern Xposed API (libxposed). Needs an LSPosed 2.x fork; 1.9.x will not load it.
-  Settings do not carry over from 3.x.
+  3.x settings usually don't carry over (best-effort import).
 
 ## 3.1
 - Outlook enrollment gate.
