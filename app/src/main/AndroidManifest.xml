@@ -10,6 +10,14 @@
       advertise an API level it no longer implements. The description the manager shows now
       comes from android:description below.
     -->
+    <!-- Package visibility for the device-owner spoof's exempt-app picker. -->
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
+    </queries>
+
     <application
         android:name=".App"
         android:allowBackup="false"

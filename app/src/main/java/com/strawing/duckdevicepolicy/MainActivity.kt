@@ -7,10 +7,15 @@ import android.app.admin.DevicePolicyManager
 import android.content.SharedPreferences
 import android.os.Bundle
 import android.os.UserManager
+import android.text.InputType
+import android.widget.EditText
+import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.Toast
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import io.github.libxposed.service.XposedService
+import java.util.concurrent.Executors
 
 class MainActivity : AppCompatActivity() {
 
@@ -68,7 +73,7 @@ class MainActivity : AppCompatActivity() {
         }
         val detail = when {
             !usingRemotePrefs -> "No Xposed framework bound"
-            scope.isNullOrEmpty() -> "Scope is empty — nothing is hooked"
+            scope.isNullOrEmpty() -> "Scope is empty, nothing is hooked"
             !master -> getString(R.string.status_inactive)
             else -> "${enabledCount()} of ${Restrictions.CATEGORIES.size} categories on"
         }
@@ -81,8 +86,7 @@ class MainActivity : AppCompatActivity() {
                 master,
                 usingRemotePrefs,
             ) { checked ->
-                write { putBoolean(Prefs.KEY_MASTER, checked) }
-                render()
+                write(mapOf(Prefs.KEY_MASTER to checked)) { render() }
             }
         )
 
@@ -112,13 +116,13 @@ class MainActivity : AppCompatActivity() {
                 scope.forEach {
                     scCol.addView(ui.infoRow(it, if (it in FRAMEWORK_SCOPES) "framework" else "app"))
                 }
-                val framework = scope.filter { it in FRAMEWORK_SCOPES }
                 scCol.addView(
                     ui.noteRow(
-                        if (framework.isEmpty()) {
-                            "No framework entry is scoped, so the device-wide categories cannot work. Managers name it differently — android, system or system_server — and ticking the wrong one does nothing. Tick every one your manager offers."
-                        } else {
-                            "Scoped as ${framework.joinToString(", ")}. If a device-wide category still does nothing, tick the other framework entries too: managers disagree about which of android / system / system_server actually reaches system_server, and only the right one works. The LSPosed log line \"installed N/M hooks in system_server\" is the proof."
+                        when {
+                            scope.none { it in SYSTEM_SERVER_SCOPES } ->
+                                "No system_server entry, so device-wide categories do nothing. Tick system or system_server."
+                            "android" in scope -> "Untick android: it hooks nothing and breaks Zygisk."
+                            else -> "Proof: \"installed N/M hooks in system_server\" in the LSPosed log."
                         }
                     )
                 )
@@ -139,10 +143,11 @@ class MainActivity : AppCompatActivity() {
         ui.content.addView(ui.sectionLabel("Device-wide", allNoneActions(enabled, deviceWide)))
         addCategoryCard(deviceWide, enabled)
         ui.content.addView(
-            ui.noteRow("These cover every app at once, so you don't have to scope apps one by one. They need the system_server entry in this module's scope — your manager calls it system or system_server. Do not tick android: since 4.8 it hooks nothing and has been reported to break Zygisk. All skips the device-owner spoof; switch that one on yourself.")
+            ui.noteRow("These cover every app without scoping and need the system or system_server entry. Don't tick android, it breaks Zygisk. All skips the device-owner spoof.")
         )
 
         ui.content.addView(ui.linkRow(exemptLabel()) { if (enabled) pickExemptApps() })
+        ui.content.addView(ui.noteRow("The real device or profile owner is told the truth without being listed."))
 
         ui.content.addView(ui.sectionLabel("App-facing", allNoneActions(enabled, appFacing)))
         addCategoryCard(appFacing, enabled)
@@ -175,7 +180,7 @@ class MainActivity : AppCompatActivity() {
                     prefs.getBoolean(Prefs.key(cat.key), cat.defaultOn),
                     enabled,
                 ) { value ->
-                    if (!write { putBoolean(Prefs.key(cat.key), value) }) render()
+                    write(mapOf(Prefs.key(cat.key) to value))
                 }
             )
         }
@@ -192,51 +197,96 @@ class MainActivity : AppCompatActivity() {
         return if (n == 0) "Device-owner spoof: no exempt apps" else "Device-owner spoof: $n exempt app" + (if (n == 1) "" else "s")
     }
 
-    /**
-     * An app that is itself the device owner has to be told the truth, or it cannot manage the
-     * device. Only launchable apps are listed: a controller the user installed always has a
-     * launcher entry, and the full package list is thousands of rows of noise.
-     */
+    /** Launchable apps plus anything already listed; others can be added by package name. */
     private fun pickExemptApps() {
         val pm = packageManager
-        val apps = runCatching {
+        val chosen = exemptList().toMutableSet()
+        val launchable = runCatching {
             pm.getInstalledApplications(0)
                 .filter { pm.getLaunchIntentForPackage(it.packageName) != null }
-                .map { it.packageName to pm.getApplicationLabel(it).toString() }
-                .sortedBy { it.second.lowercase() }
-        }.getOrDefault(emptyList())
-        if (apps.isEmpty()) return
-        val chosen = exemptList().toMutableSet()
+                .associate { it.packageName to pm.getApplicationLabel(it).toString() }
+        }.getOrDefault(emptyMap())
+        val apps = (launchable + (chosen - launchable.keys).associateWith { it })
+            .toList()
+            .sortedBy { it.second.lowercase() }
         val labels = apps.map { "${it.second}\n${it.first}" }.toTypedArray()
         val checked = apps.map { it.first in chosen }.toBooleanArray()
-        androidx.appcompat.app.AlertDialog.Builder(this)
+        AlertDialog.Builder(this)
             .setTitle("Answer these apps truthfully")
             .setMultiChoiceItems(labels, checked) { _, which, isChecked ->
                 if (isChecked) chosen.add(apps[which].first) else chosen.remove(apps[which].first)
             }
-            .setPositiveButton("Save") { _, _ ->
-                if (write { putString(Prefs.KEY_OWNER_EXCLUDE, chosen.sorted().joinToString(",")) }) render()
+            .setPositiveButton("Save") { _, _ -> saveExempt(chosen) }
+            .setNeutralButton("Add package") { _, _ -> addExemptPackage(chosen) }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun addExemptPackage(chosen: MutableSet<String>) {
+        val input = EditText(this).apply {
+            hint = "com.example.dpc"
+            isSingleLine = true
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+        }
+        val frame = FrameLayout(this).apply {
+            setPadding(ui.dp(20), ui.dp(8), ui.dp(20), 0)
+            addView(input)
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Package name")
+            .setView(frame)
+            .setPositiveButton("Add") { _, _ ->
+                // IMEs auto-space after "."
+                val name = input.text.filterNot { it.isWhitespace() }.toString()
+                if (PACKAGE_NAME.matches(name)) {
+                    chosen.add(name)
+                    saveExempt(chosen)
+                } else {
+                    Toast.makeText(this, "Not a package name: $name", Toast.LENGTH_LONG).show()
+                }
             }
             .setNegativeButton("Cancel", null)
             .show()
     }
 
+    private fun saveExempt(chosen: Set<String>) =
+        write(mapOf(Prefs.KEY_OWNER_EXCLUDE to chosen.sorted().joinToString(","))) { render() }
+
     private fun setAll(categories: List<Restrictions.Category>, value: Boolean) {
         if (!prefs.getBoolean(Prefs.KEY_MASTER, true) || categories.isEmpty()) return
-        write { categories.forEach { putBoolean(Prefs.key(it.key), value) } }
-        render()
+        write(categories.associate { Prefs.key(it.key) to value }) { render() }
     }
 
-    private fun write(block: SharedPreferences.Editor.() -> Unit): Boolean {
-        val edit = prefs.edit()
-        if (edit == null) {
-            Toast.makeText(this, R.string.settings_read_only, Toast.LENGTH_LONG).show()
-            return false
+    /** Commits off the main thread; a refused write is rolled back and reported. */
+    private fun write(changes: Map<String, Any>, after: () -> Unit = {}) {
+        val target = prefs
+        val before = changes.keys.associateWith { target.all[it] }
+        WRITER.execute {
+            val ok = commit(target, changes)
+            if (!ok) commit(target, before)
+            runOnUiThread {
+                if (isDestroyed) return@runOnUiThread
+                if (ok) {
+                    after()
+                } else {
+                    Toast.makeText(this, R.string.settings_read_only, Toast.LENGTH_LONG).show()
+                    render()
+                }
+            }
         }
-        edit.block()
-        edit.apply()
-        return true
     }
+
+    private fun commit(target: SharedPreferences, values: Map<String, Any?>): Boolean = runCatching {
+        val edit = target.edit()
+        for ((key, value) in values) {
+            when (value) {
+                null -> edit.remove(key)
+                is Boolean -> edit.putBoolean(key, value)
+                is String -> edit.putString(key, value)
+            }
+        }
+        edit.commit()
+    }.getOrDefault(false)
 
     private fun enabledCount(): Int =
         Restrictions.CATEGORIES.count { prefs.getBoolean(Prefs.key(it.key), it.defaultOn) }
@@ -259,18 +309,22 @@ class MainActivity : AppCompatActivity() {
         }.getOrDefault(0)
         stateCol.addView(ui.thinDivider())
         stateCol.addView(ui.statRow("active device admins", admins.toString(), admins > 0))
-        stateCol.addView(ui.noteRow("The admin count comes from a different path and is not touched by the device-wide hooks."))
-        val deviceWideOn = prefs.getBoolean(Prefs.KEY_MASTER, true) && DEVICE_WIDE_KEYS.any {
-            prefs.getBoolean(Prefs.key(it), Restrictions.CATEGORY_BY_KEY[it]?.defaultOn ?: true)
-        }
+        val master = prefs.getBoolean(Prefs.KEY_MASTER, true)
+        fun on(key: String) =
+            master && prefs.getBoolean(Prefs.key(key), Restrictions.CATEGORY_BY_KEY[key]?.defaultOn ?: true)
         stateCol.addView(
             ui.noteRow(
-                "Asked live, the same way any app asks. The answer comes from system_server, which is where the device-wide hooks live — so this is what an app is told, not what your admin set." +
-                    if (deviceWideOn) {
-                        " With those categories on, a key reads \"not set\" whether it was never set or the bypass is clearing it. For the unfiltered truth: adb shell dumpsys user."
-                    } else {
-                        " The device-wide categories are off, so nothing is being cleared and these are the set values."
-                    }
+                if (on(Restrictions.OWNER_SERVER)) "The device-owner spoof is on, so this app is told 0 like any other."
+                else "Only the device-owner spoof changes this count."
+            )
+        )
+        stateCol.addView(
+            ui.noteRow(
+                if (DEVICE_WIDE_KEYS.any(::on)) {
+                    "What an app is told, live. \"not set\" may be the bypass at work; the truth is in adb shell dumpsys user."
+                } else {
+                    "What an app is told, live. Device-wide categories are off, so these are the real values."
+                }
             )
         )
         state.addView(stateCol)
@@ -279,18 +333,12 @@ class MainActivity : AppCompatActivity() {
         ui.content.addView(ui.sectionLabel("Where the hook report is"))
         val where = ui.outlinedCard()
         val whereCol = ui.column()
-        whereCol.addView(
-            ui.bodyText(
-                "In the LSPosed log, not here. The framework's file store for a module is root-owned, so a hooked process cannot write into it — this screen has no way to receive the report."
-            )
-        )
+        whereCol.addView(ui.bodyText("In the LSPosed log. A hooked process cannot write to this app."))
         whereCol.addView(ui.thinDivider())
         whereCol.addView(ui.statRow("installed N/M hooks in …", "per process", false))
         whereCol.addView(ui.statRow("first hit: <category> …", "when it fires", false))
         whereCol.addView(
-            ui.noteRow(
-                "Open your manager's log, filter for this module, and look for those two. The first names anything that did not resolve; the second appears the first time a category actually does something. If a category never appears, it never fired — usually a scope that does not reach system_server."
-            )
+            ui.noteRow("The first names rows that did not resolve. A category with no hit never fired, usually a scope that misses system_server.")
         )
         where.addView(whereCol)
         ui.content.addView(where)
@@ -352,5 +400,8 @@ class MainActivity : AppCompatActivity() {
             "no_debugging_features",
         )
         val FRAMEWORK_SCOPES = setOf("android", "system", "system_server")
+        val SYSTEM_SERVER_SCOPES = setOf("system", "system_server")
+        val PACKAGE_NAME = Regex("[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z][A-Za-z0-9_]*)+")
+        val WRITER = Executors.newSingleThreadExecutor()
     }
 }

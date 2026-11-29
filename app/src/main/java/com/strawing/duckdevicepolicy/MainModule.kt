@@ -10,7 +10,9 @@ import io.github.libxposed.api.XposedModule
 import io.github.libxposed.api.XposedModuleInterface.ModuleLoadedParam
 import io.github.libxposed.api.XposedModuleInterface.PackageReadyParam
 import io.github.libxposed.api.XposedModuleInterface.SystemServerStartingParam
+import java.lang.reflect.Field
 import java.lang.reflect.Method
+import java.lang.reflect.Modifier
 import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
@@ -99,7 +101,7 @@ class MainModule : XposedModule() {
         for (spec in specs) {
             val (clazz, loader) = resolveClass(spec.className, classLoader)
             if (clazz == null) {
-                resolution[spec.key] = "no-class"
+                miss(spec, "no-class")
                 loaderUsed[spec.className.substringAfterLast('.')] = "none"
                 continue
             }
@@ -108,33 +110,39 @@ class MainModule : XposedModule() {
                 Array<Class<*>>(spec.paramTypes.size) { paramClass(spec.paramTypes[it], clazz.classLoader ?: classLoader) }
             }.getOrNull()
             if (params == null) {
-                resolution[spec.key] = "no-params"
+                miss(spec, "no-params")
                 continue
             }
             val method = findMethod(clazz, spec.method, params)
             if (method == null) {
-                resolution[spec.key] = "no-method"
+                miss(spec, "no-method")
                 continue
             }
             val hooked = runCatching { hook(method).intercept(hookerFor(spec)) }.isSuccess
             resolution[spec.key] = if (hooked) "ok" else "hook-failed"
             if (hooked) installed++
         }
+        val expected = specs.count { resolution[it.key] != ABSENT }
         installedCount.addAndGet(installed)
-        totalCount.addAndGet(specs.size)
+        totalCount.addAndGet(expected)
         val unresolved = specs.mapNotNull { s ->
-            resolution[s.key]?.takeIf { it != "ok" }?.let { "${s.category}/${s.id}=$it" }
+            resolution[s.key]?.takeIf { it != "ok" && it != ABSENT }?.let { "${s.category}/${s.id}=$it" }
         }.distinct()
         log(
             if (installed == 0) Log.ERROR else Log.INFO,
             TAG,
-            "installed $installed/${specs.size} hooks in $where" +
+            "installed $installed/$expected hooks in $where" +
                 if (unresolved.isEmpty()) "" else " | ${unresolved.size} unresolved"
         )
         unresolved.chunked(UNRESOLVED_PER_LINE).forEachIndexed { index, chunk ->
             log(Log.ERROR, TAG, "unresolved in $where [${index + 1}]: ${chunk.joinToString(", ")}")
         }
         logReport()
+    }
+
+    /** Optional rows cover overloads some releases lack; their absence is not an error. */
+    private fun miss(spec: Restrictions.Spec, reason: String) {
+        resolution[spec.key] = if (spec.optional) ABSENT else reason
     }
 
     private fun paramClass(name: String, classLoader: ClassLoader): Class<*> = when (name) {
@@ -156,61 +164,39 @@ class MainModule : XposedModule() {
         return null
     }
 
-    /**
-     * `owner_server` is the only category whose rows are real binder entry points that
-     * DevicePolicyManagerService also re-enters itself — `getDeviceOwnerComponent` alone has
-     * seven in-process callers, including the path that writes a new owner. The category
-     * promises to answer apps, so hold it to that: an app caller carries its own uid, while
-     * the framework asking itself carries the system uid. This is not the guard 4.8 removed;
-     * that one sat on client-side DevicePolicyManager hooks inside system_server, where no
-     * app is ever the caller and the question was meaningless.
-     */
-    private fun servingApp(): Boolean =
-        runCatching { Binder.getCallingUid() >= Process.FIRST_APPLICATION_UID }.getOrDefault(false)
+    /** App callers by appId, minus real owners and exempt apps. No PackageManager calls on DPMS threads. */
+    private fun spoofOwnerFor(chain: XposedInterface.Chain): Boolean {
+        val uid = runCatching { Binder.getCallingUid() }.getOrNull() ?: return false
+        val appId = uid % PER_USER_RANGE
+        if (appId < Process.FIRST_APPLICATION_UID) return false
+        val truthful = exemptNames() + owners.packages(chain.thisObject, uid / PER_USER_RANGE)
+        return appId !in packageIds.of(truthful)
+    }
 
-    /**
-     * A device-policy controller the user runs themselves has to be told the truth, or it cannot
-     * manage the device it legitimately owns. Resolved through /data/system/packages.list rather
-     * than a PackageManager call: this runs on a binder thread inside system_server, answering
-     * DevicePolicyManagerService, and re-entering package code from there invites a lock cycle.
-     */
     @Volatile private var exemptSpec: String? = null
-    @Volatile private var exemptAppIds: Set<Int> = emptySet()
+    @Volatile private var exemptList: List<String> = emptyList()
 
-    private fun callerExempt(): Boolean {
+    private fun exemptNames(): List<String> {
         val spec = prefs?.getString(Prefs.KEY_OWNER_EXCLUDE, "").orEmpty()
         if (spec != exemptSpec) {
+            exemptList = spec.split(',').map { it.trim() }.filter { it.isNotEmpty() }
             exemptSpec = spec
-            exemptAppIds = resolveAppIds(spec.split(',').map { it.trim() }.filter { it.isNotEmpty() })
         }
-        if (exemptAppIds.isEmpty()) return false
-        val uid = runCatching { Binder.getCallingUid() }.getOrNull() ?: return false
-        return (uid % PER_USER_RANGE) in exemptAppIds
+        return exemptList
     }
 
-    private fun resolveAppIds(names: List<String>): Set<Int> {
-        if (names.isEmpty()) return emptySet()
-        return runCatching {
-            File(PACKAGES_LIST).useLines { lines ->
-                lines.mapNotNull { line ->
-                    val parts = line.split(' ')
-                    if (parts.size >= 2 && parts[0] in names) {
-                        parts[1].toIntOrNull()?.let { it % PER_USER_RANGE }
-                    } else {
-                        null
-                    }
-                }.toSet()
-            }
-        }.getOrDefault(emptySet())
-    }
+    private val packageIds = PackageIds()
+    private val owners = OwnerLookup { log(Log.ERROR, TAG, "owner lookup unavailable: $it") }
 
     private fun hookerFor(spec: Restrictions.Spec) = XposedInterface.Hooker { chain ->
         val transform = spec.transform
-        if (spec.category == Restrictions.OWNER_SERVER && (!servingApp() || callerExempt())) {
+        if (!bypass(spec.category) || !appliesTo(spec, chain)) {
             chain.proceed()
-        } else if (!bypass(spec.category) || !appliesTo(spec, chain)) {
+        } else if (spec.category == Restrictions.OWNER_SERVER && !spoofOwnerFor(chain)) {
             chain.proceed()
         } else if (transform == null) {
+            // Proceed first so permission checks and their exceptions stay stock.
+            chain.proceed()
             countHit(spec)
             spec.result()
         } else {
@@ -261,7 +247,7 @@ class MainModule : XposedModule() {
             }
             for (category in Restrictions.CATEGORIES) {
                 val rows = Restrictions.ALL.filter {
-                    it.category == category.key && resolution.containsKey(it.key)
+                    it.category == category.key && resolution[it.key].let { r -> r != null && r != ABSENT }
                 }
                 if (rows.isEmpty()) continue
                 val ok = rows.count { resolution[it.key] == "ok" }
@@ -277,7 +263,101 @@ class MainModule : XposedModule() {
     private companion object {
         const val TAG = "DuckDevicePolicy"
         const val UNRESOLVED_PER_LINE = 10
-        const val PER_USER_RANGE = 100000
-        const val PACKAGES_LIST = "/data/system/packages.list"
+        const val ABSENT = "absent"
+    }
+}
+
+private const val PER_USER_RANGE = 100000
+private const val PACKAGES_LIST = "/data/system/packages.list"
+
+/** Package name to appId from packages.list, reread when the file changes. */
+private class PackageIds {
+    @Volatile private var stamp = Long.MIN_VALUE
+    @Volatile private var ids: Map<String, Int> = emptyMap()
+
+    fun of(names: Collection<String>): Set<Int> {
+        if (names.isEmpty()) return emptySet()
+        refresh()
+        val map = ids
+        return names.mapNotNullTo(HashSet()) { map[it] }
+    }
+
+    private fun refresh() {
+        val file = File(PACKAGES_LIST)
+        val modified = file.lastModified()
+        if (modified == stamp) return
+        runCatching {
+            file.useLines { lines ->
+                lines.mapNotNull { line ->
+                    val parts = line.split(' ', limit = 3)
+                    parts.getOrNull(1)?.toIntOrNull()?.let { parts[0] to it % PER_USER_RANGE }
+                }.toMap()
+            }
+        }.onSuccess {
+            ids = it
+            stamp = modified
+        }
+    }
+}
+
+/** The real device owner and the caller's profile owner, read from DPMS's Owners record. */
+private class OwnerLookup(private val onUnavailable: (Throwable) -> Unit) {
+    private class Handles(val path: List<Field>, val deviceOwner: Method, val profileOwner: Method)
+
+    @Volatile private var handles: Handles? = null
+    @Volatile private var failed = false
+
+    fun packages(dpms: Any?, userId: Int): List<String> {
+        if (dpms == null) return emptyList()
+        val h = handles ?: resolve(dpms) ?: return emptyList()
+        return runCatching {
+            val owners = h.path.fold<Field, Any?>(dpms) { obj, f -> obj?.let(f::get) } ?: return emptyList()
+            listOfNotNull(
+                h.deviceOwner.invoke(owners) as String?,
+                h.profileOwner.invoke(owners, userId) as String?,
+            )
+        }.getOrDefault(emptyList())
+    }
+
+    @Synchronized
+    private fun resolve(dpms: Any): Handles? {
+        handles?.let { return it }
+        if (failed) return null
+        return runCatching {
+            val path = ownersPath(dpms.javaClass) ?: throw NoSuchFieldException(OWNERS)
+            val type = path.last().type
+            Handles(
+                path,
+                type.getDeclaredMethod("getDeviceOwnerPackageName").apply { isAccessible = true },
+                type.getDeclaredMethod("getProfileOwnerPackage", Integer.TYPE).apply { isAccessible = true },
+            )
+        }.onFailure {
+            failed = true
+            onUnavailable(it)
+        }.getOrNull().also { handles = it }
+    }
+
+    /** DPMS.mOwners on AOSP; DPMS.mDeviceAdmins.mOwners on newer builds. */
+    private fun ownersPath(dpms: Class<*>): List<Field>? {
+        val outer = instanceFields(dpms)
+        outer.firstOrNull { it.type.name == OWNERS }?.let { return listOf(it) }
+        for (f in outer) {
+            if (!f.type.name.startsWith(OWNERS_PACKAGE)) continue
+            val inner = instanceFields(f.type).firstOrNull { it.type.name == OWNERS } ?: continue
+            return listOf(f, inner)
+        }
+        return null
+    }
+
+    private fun instanceFields(start: Class<*>): List<Field> =
+        generateSequence(start) { it.superclass }
+            .flatMap { c -> runCatching { c.declaredFields.asList() }.getOrDefault(emptyList()) }
+            .filter { !Modifier.isStatic(it.modifiers) }
+            .onEach { it.isAccessible = true }
+            .toList()
+
+    private companion object {
+        const val OWNERS_PACKAGE = "com.android.server.devicepolicy."
+        const val OWNERS = OWNERS_PACKAGE + "Owners"
     }
 }

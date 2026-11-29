@@ -17,6 +17,7 @@ object Restrictions {
     private const val STR = "java.lang.String"
     private const val INT = "int"
     private const val BOOL = "boolean"
+    private const val USER_HANDLE = "android.os.UserHandle"
 
     private const val USER_NULL = -10000
 
@@ -48,18 +49,18 @@ object Restrictions {
 
     val CATEGORIES: List<Category> = listOf(
         Category(CAMERA, "Camera block", "Report the camera as not disabled"),
-        Category(SCREEN_CAPTURE, "Screenshot / screen-record block", "Allow screen capture"),
+        Category(SCREEN_CAPTURE, "Screenshot / screen-record block", "Report screen capture as allowed"),
         Category(ADMIN, "Device admin & managed-profile checks", "Look unmanaged (no admin, no managed profile)"),
-        Category(OWNER, "Device-owner / fully-managed checks", "Hide the device owner — what Google Photos reads for Locked Folder"),
-        Category(PASSWORD, "Password & PIN policy", "Drop length, complexity, expiry and wipe rules"),
-        Category(KEYGUARD, "Lock-screen feature limits", "Re-enable camera, notifications, etc. on keyguard"),
+        Category(OWNER, "Device-owner / fully-managed checks", "Hide the device owner (what Google Photos reads for Locked Folder)"),
+        Category(PASSWORD, "Password & PIN policy", "Report no password rules. Failed-unlock wipes still happen"),
+        Category(KEYGUARD, "Lock-screen feature limits", "Report no lock-screen feature limits"),
         Category(ENCRYPTION, "Storage-encryption enforcement", "Report encryption as not required"),
         Category(APP_RESTRICTIONS, "Managed app configuration", "Return empty app-restriction bundles"),
         Category(USER_RESTRICTIONS, "User restrictions (DISALLOW_*)", "Clear the restriction view inside scoped processes"),
-        Category(MAX_LOCK, "Auto-lock timeout", "Remove the forced maximum time-to-lock"),
+        Category(MAX_LOCK, "Auto-lock timeout", "Report no forced time-to-lock"),
         Category(LOCK_TASK, "Kiosk / lock-task mode", "Report lock-task as permitted / unrestricted"),
-        Category(PERMITTED, "Allowed IMEs & accessibility", "Remove input-method / accessibility allow-lists"),
-        Category(MISC, "Misc (auto-time, cross-profile, BT)", "Clear assorted smaller restrictions"),
+        Category(PERMITTED, "Allowed IMEs & accessibility", "Report no input-method or accessibility allow-list"),
+        Category(MISC, "Misc (auto-time, cross-profile, BT)", "Report auto-time, cross-profile and BT sharing as unrestricted"),
         Category(OUTLOOK_ENROLLMENT, "Outlook enrollment gate", "Report the device as already MDM-enrolled inside Outlook"),
         Category(
             PACKAGE_INSTALL,
@@ -76,7 +77,7 @@ object Restrictions {
         Category(
             OWNER_SERVER,
             "Device-owner spoof, device-wide",
-            "Answer \"no device owner\" to apps, without scoping each one. Leave off unless you need it",
+            "Answer \"no device owner\" to other apps without scoping them. Leave off unless you need it",
             deviceWide = true,
             defaultOn = false,
         ),
@@ -95,6 +96,7 @@ object Restrictions {
         val keys: Set<String>? = null,
         val keyArg: Int = 0,
         val transform: ((Any?) -> Any?)? = null,
+        val optional: Boolean = false,
         val result: () -> Any? = { null },
     ) {
         val id: String get() = "${className.substringAfterLast('.')}#$method"
@@ -126,13 +128,16 @@ object Restrictions {
         Spec(category, UMS, "getUserRestrictionSource", arrayOf(STR, INT), keys = keys) { 0 },
         Spec(category, UMS, "getUserRestrictionSources", arrayOf(STR, INT), keys = keys) { emptyList<Any>() },
         Spec(category, UMS_LOCAL, "getUserRestriction", arrayOf(INT, STR), keys = keys, keyArg = 1) { false },
+        Spec(category, UMS_LOCAL, "hasUserRestriction", arrayOf(STR, INT), keys = keys, optional = true) { false },
         Spec(category, UMS, "getUserRestrictions", arrayOf(INT), transform = without(keys)),
     )
 
     val ALL: List<Spec> = listOf(
         Spec(CAMERA, DPM, "getCameraDisabled", arrayOf(CN)) { false },
+        Spec(CAMERA, DPM, "getCameraDisabled", arrayOf(CN, INT), optional = true) { false },
 
         Spec(SCREEN_CAPTURE, DPM, "getScreenCaptureDisabled", arrayOf(CN)) { false },
+        Spec(SCREEN_CAPTURE, DPM, "getScreenCaptureDisabled", arrayOf(CN, INT), optional = true) { false },
 
         Spec(ADMIN, DPM, "isAdminActive", arrayOf(CN)) { false },
         Spec(ADMIN, DPM, "isDeviceOwnerApp", arrayOf(STR)) { false },
@@ -158,7 +163,9 @@ object Restrictions {
         Spec(OWNER, DPM, "isAffiliatedUser", arrayOf()) { false },
 
         Spec(PASSWORD, DPM, "getPasswordQuality", arrayOf(CN)) { 0 },
+        Spec(PASSWORD, DPM, "getPasswordQuality", arrayOf(CN, INT), optional = true) { 0 },
         Spec(PASSWORD, DPM, "getPasswordMinimumLength", arrayOf(CN)) { 0 },
+        Spec(PASSWORD, DPM, "getPasswordMinimumLength", arrayOf(CN, INT), optional = true) { 0 },
         Spec(PASSWORD, DPM, "getPasswordMinimumLetters", arrayOf(CN)) { 0 },
         Spec(PASSWORD, DPM, "getPasswordMinimumNumeric", arrayOf(CN)) { 0 },
         Spec(PASSWORD, DPM, "getPasswordMinimumSymbols", arrayOf(CN)) { 0 },
@@ -173,6 +180,7 @@ object Restrictions {
         Spec(PASSWORD, DPM, "isActivePasswordSufficient", arrayOf()) { true },
 
         Spec(KEYGUARD, DPM, "getKeyguardDisabledFeatures", arrayOf(CN)) { 0 },
+        Spec(KEYGUARD, DPM, "getKeyguardDisabledFeatures", arrayOf(CN, INT), optional = true) { 0 },
 
         Spec(ENCRYPTION, DPM, "getStorageEncryption", arrayOf(CN)) { false },
 
@@ -181,9 +189,13 @@ object Restrictions {
 
         Spec(USER_RESTRICTIONS, DPM, "getUserRestrictions", arrayOf(CN)) { bundle() },
         Spec(USER_RESTRICTIONS, UM, "getUserRestrictions", arrayOf()) { bundle() },
+        Spec(USER_RESTRICTIONS, UM, "getUserRestrictions", arrayOf(USER_HANDLE)) { bundle() },
         Spec(USER_RESTRICTIONS, UM, "hasUserRestriction", arrayOf(STR)) { false },
+        Spec(USER_RESTRICTIONS, UM, "hasUserRestriction", arrayOf(STR, USER_HANDLE), optional = true) { false },
+        Spec(USER_RESTRICTIONS, UM, "hasUserRestrictionForUser", arrayOf(STR, USER_HANDLE), optional = true) { false },
 
         Spec(MAX_LOCK, DPM, "getMaximumTimeToLock", arrayOf(CN)) { 0L },
+        Spec(MAX_LOCK, DPM, "getMaximumTimeToLock", arrayOf(CN, INT), optional = true) { 0L },
 
         Spec(LOCK_TASK, DPM, "isLockTaskPermitted", arrayOf(STR)) { true },
         Spec(LOCK_TASK, DPM, "getLockTaskFeatures", arrayOf(CN)) { 0 },
